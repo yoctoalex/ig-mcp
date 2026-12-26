@@ -245,6 +245,33 @@ class InstagramMCPServer:
                     },
                 ),
                 Tool(
+                    name="delete_facebook_post",
+                    description=(
+                        "Delete a post from the configured Facebook Page. "
+                        "Irreversible. Without confirm=true it only returns the post "
+                        "that would be deleted. Show it to the user and set "
+                        "confirm=true only after they approve it."
+                    ),
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "post_id": {
+                                "type": "string",
+                                "description": (
+                                    "Post ID as returned by publish_facebook_post "
+                                    "(<page id>_<number>)"
+                                ),
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Delete for real (default false)",
+                                "default": False,
+                            },
+                        },
+                        "required": ["post_id"],
+                    },
+                ),
+                Tool(
                     name="cross_post",
                     description=(
                         "Publish one image with text to both Instagram and the "
@@ -1169,6 +1196,24 @@ class InstagramMCPServer:
                     result = MCPToolResult(
                         success=True,
                         data=data,
+                        metadata={
+                            "tool": name,
+                            "timestamp": datetime.utcnow().isoformat(),
+                        },
+                    )
+
+                elif name == "delete_facebook_post":
+                    post_id = arguments["post_id"]
+                    if arguments.get("confirm") is True:
+                        post = await instagram_client.delete_page_post(post_id)
+                        status = "deleted"
+                    else:
+                        post = await instagram_client.get_page_post(post_id)
+                        status = "preview_not_deleted"
+
+                    result = MCPToolResult(
+                        success=True,
+                        data={"status": status, "post": post},
                         metadata={
                             "tool": name,
                             "timestamp": datetime.utcnow().isoformat(),

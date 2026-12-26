@@ -192,3 +192,42 @@ async def test_tool_publishes_with_confirm(client):
 
     assert result["data"]["status"] == "published"
     client.client.post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_previews_then_deletes_with_confirm(client):
+    client._facebook_page = {
+        "id": "page1",
+        "name": "Shop",
+        "access_token": "page-token",
+    }
+    client.client.get.return_value = _response({"id": "page1_9", "message": "Hi"})
+    client.client.delete = AsyncMock(return_value=_response({"success": True}))
+
+    result = await _call(client, "delete_facebook_post", {"post_id": "page1_9"})
+    assert result["data"] == {
+        "status": "preview_not_deleted",
+        "post": {"id": "page1_9", "message": "Hi"},
+    }
+    client.client.delete.assert_not_awaited()
+
+    result = await _call(
+        client, "delete_facebook_post", {"post_id": "page1_9", "confirm": True}
+    )
+    assert result["data"]["status"] == "deleted"
+    call = client.client.delete.call_args
+    assert call.args[0] == "https://graph.facebook.com/v27.0/page1_9"
+    assert call.kwargs["params"] == {"access_token": "page-token"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_id", ["page1", "other_9", "page10_9"])
+async def test_delete_rejects_ids_outside_the_page(client, post_id):
+    client.client.delete = AsyncMock()
+
+    result = await _call(
+        client, "delete_facebook_post", {"post_id": post_id, "confirm": True}
+    )
+
+    assert result["success"] is False
+    client.client.delete.assert_not_awaited()

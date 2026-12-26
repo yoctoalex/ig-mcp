@@ -1127,6 +1127,29 @@ class InstagramClient:
             scheduled_publish_time=scheduled,
         )
 
+    async def get_page_post(self, post_id: str) -> Dict[str, Any]:
+        """Return a post after checking it belongs to the configured Page."""
+        page = await self.get_facebook_page()
+        if not post_id.startswith(f"{page['id']}_"):
+            raise InstagramAPIError(
+                f"post_id must belong to the configured Page: {page['id']}_<number>"
+            )
+        return await self._page_request(
+            "GET",
+            post_id,
+            page["access_token"],
+            params={"fields": "id,message,created_time,permalink_url"},
+        )
+
+    async def delete_page_post(self, post_id: str) -> Dict[str, Any]:
+        """Delete a post from the Facebook Page; return what was deleted."""
+        post = await self.get_page_post(post_id)
+        page = await self.get_facebook_page()
+        response = await self._page_request("DELETE", post_id, page["access_token"])
+        if response.get("success") is not True:
+            raise InstagramAPIError("Facebook did not confirm the deletion")
+        return post
+
     async def check_cross_post(self, request: CrossPostRequest) -> Dict[str, str]:
         """Check both destinations without publishing; return the Page."""
         page = await self.get_facebook_page()
