@@ -1810,6 +1810,46 @@ Please provide:
                 ),
             )
 
+    def _build_streamable_http_app(self, path: str, host: str):
+        """Build the ASGI app that serves MCP over Streamable HTTP."""
+        from contextlib import asynccontextmanager
+
+        from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp.server.transport_security import TransportSecuritySettings
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+
+        # DNS-rebinding protection for loopback binds. Other binds sit behind a
+        # proxy with an unknown Host header and rely on the bearer token.
+        security_settings = None
+        if host in ("127.0.0.1", "localhost", "::1"):
+            security_settings = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+                allowed_origins=[
+                    "http://127.0.0.1:*",
+                    "http://localhost:*",
+                    "http://[::1]:*",
+                ],
+            )
+
+        manager = StreamableHTTPSessionManager(
+            app=self.server, security_settings=security_settings
+        )
+
+        class MCPEndpoint:
+            """ASGI endpoint; a class instance so Starlette passes it raw ASGI."""
+
+            async def __call__(self, scope, receive, send) -> None:
+                await manager.handle_request(scope, receive, send)
+
+        @asynccontextmanager
+        async def lifespan(_app):
+            async with manager.run():
+                yield
+
+        return Starlette(routes=[Route(path, MCPEndpoint())], lifespan=lifespan)
+
     async def _run_streamable_http(self) -> None:
         """Serve MCP over Streamable HTTP (loopback by default)."""
         import secrets
@@ -1842,10 +1882,7 @@ Please provide:
                 "any local client can call Instagram tools. Set a bearer token for defense in depth."
             )
 
-        app = self.server.streamable_http_app(
-            streamable_http_path=path,
-            host=host,
-        )
+        app = self._build_streamable_http_app(path=path, host=host)
 
         if auth_token:
             expected = f"Bearer {auth_token}"
@@ -1924,6 +1961,9 @@ async def main():
 
     settings = get_settings()
     logging.basicConfig(level=getattr(logging, settings.log_level))
+    # httpx logs full request URLs, which carry access_token, at INFO.
+    for noisy_logger in ("httpx", "httpcore"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
     # Create and run server
     server = InstagramMCPServer()

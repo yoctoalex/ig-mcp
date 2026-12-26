@@ -1,6 +1,6 @@
 # Core MCP dependencies
-mcp>=1.0.0
-fastmcp>=0.1.0
+# 2.x removed the low-level Server decorators this server is built on
+mcp>=1.30.0,<2
 
 # HTTP client for Instagram API
 httpx>=0.25.0
