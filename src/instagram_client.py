@@ -15,7 +15,7 @@ import structlog
 from asyncio_throttle import Throttler
 from PIL import Image
 
-from .config import InstagramAuthMode, get_settings
+from .config import FACEBOOK_GRAPH_HOST, InstagramAuthMode, get_settings
 from .models.instagram_models import (
     AccountInsight,
     BusinessDiscoveryMedia,
@@ -23,6 +23,7 @@ from .models.instagram_models import (
     CarouselItemType,
     ContainerStatus,
     ContentPublishingLimit,
+    CrossPostRequest,
     DebugTokenResponse,
     DeleteCommentResponse,
     FacebookPage,
@@ -37,9 +38,11 @@ from .models.instagram_models import (
     InstagramMessage,
     InstagramProfile,
     MediaInsight,
+    PagePostResponse,
     PublishCarouselRequest,
     PublishMediaRequest,
     PublishMediaResponse,
+    PublishPagePostRequest,
     PublishReelRequest,
     PublishStoryRequest,
     RateLimitInfo,
@@ -122,6 +125,9 @@ class InstagramClient:
             timeout=httpx.Timeout(30.0),
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
         )
+
+        # Page name and token, resolved on first Page call
+        self._facebook_page: Optional[Dict[str, str]] = None
 
         # Cache for storing responses
         self._cache: Dict[str, Dict[str, Any]] = {}
@@ -364,6 +370,8 @@ class InstagramClient:
         data: Optional[Dict[str, Any]] = None,
         use_cache: bool = True,
         use_facebook_api: bool = False,
+        access_token: Optional[str] = None,
+        base_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Make HTTP request to Instagram API with rate limiting and error handling.
@@ -371,11 +379,13 @@ class InstagramClient:
         Args:
             use_facebook_api: If True, use graph.facebook.com instead of graph.instagram.com.
                              Required for Instagram Direct Messaging (Messenger Platform API).
+            access_token: Token to use instead of the configured Instagram token.
+            base_url: Versioned Graph URL to use instead of the configured one.
         """
 
         # Prepare request parameters (copy so callers' dicts are not mutated)
         params = dict(params or {})
-        params["access_token"] = self.access_token
+        params["access_token"] = access_token or self.access_token
 
         try:
             safe_endpoint = validate_graph_endpoint(endpoint)
@@ -393,10 +403,11 @@ class InstagramClient:
         # Apply rate limiting
         async with self.throttler:
             # Choose base URL: Facebook for DMs, Instagram for everything else
-            if use_facebook_api:
-                base_url = "https://graph.facebook.com/v22.0"
-            else:
-                base_url = self.base_url
+            if base_url is None:
+                if use_facebook_api:
+                    base_url = "https://graph.facebook.com/v22.0"
+                else:
+                    base_url = self.base_url
 
             url = f"{base_url}/{safe_endpoint}"
 
@@ -1015,6 +1026,133 @@ class InstagramClient:
         except Exception as e:
             logger.error("Failed to publish media", error=str(e))
             raise InstagramAPIError(f"Failed to publish media: {str(e)}")
+
+    async def _page_request(
+        self, method: str, endpoint: str, access_token: str, **kwargs: Any
+    ) -> Dict[str, Any]:
+        """Call graph.facebook.com with a Page-related token, uncached."""
+        return await self._make_request(
+            method,
+            endpoint,
+            use_cache=False,
+            access_token=access_token,
+            base_url=f"{FACEBOOK_GRAPH_HOST}/{self.settings.instagram_api_version}",
+            **kwargs,
+        )
+
+    async def get_facebook_page(self) -> Dict[str, str]:
+        """Return id, name and Page access token of the configured Page.
+
+        Posting needs a Page token, so a configured system user or user token
+        is exchanged for one here.
+        """
+        if self._facebook_page:
+            return self._facebook_page
+
+        page_id = (self.settings.facebook_page_id or "").strip()
+        token = (self.settings.facebook_page_access_token or "").strip()
+        if not page_id or not token:
+            raise InstagramAPIError(
+                "Facebook Page publishing is not configured. Set FACEBOOK_PAGE_ID "
+                "and FACEBOOK_PAGE_ACCESS_TOKEN."
+            )
+
+        data = await self._page_request(
+            "GET", page_id, token, params={"fields": "id,name,access_token"}
+        )
+        if not data.get("access_token"):
+            raise InstagramAPIError(
+                "Meta returned no Page access token. Check that the token's user is "
+                "assigned to the Page with content access and that the token has "
+                "pages_manage_posts, pages_read_engagement and pages_show_list."
+            )
+        self._facebook_page = {
+            "id": str(data.get("id") or page_id),
+            "name": data.get("name") or "",
+            "access_token": data["access_token"],
+        }
+        return self._facebook_page
+
+    async def publish_page_post(
+        self, request: PublishPagePostRequest
+    ) -> PagePostResponse:
+        """Publish or schedule a text, link or photo post on the Facebook Page."""
+        page = await self.get_facebook_page()
+        page_id, token = page["id"], page["access_token"]
+        scheduled = request.scheduled_publish_time
+
+        if request.image_url and not scheduled:
+            photo: Dict[str, Any] = {"url": str(request.image_url), "published": True}
+            if request.message:
+                photo["caption"] = request.message
+            response = await self._page_request(
+                "POST", f"{page_id}/photos", token, data=photo
+            )
+        else:
+            post: Dict[str, Any] = {}
+            if request.message:
+                post["message"] = request.message
+            if request.link:
+                post["link"] = str(request.link)
+            if scheduled:
+                post["published"] = False
+                post["scheduled_publish_time"] = int(scheduled.timestamp())
+                post["unpublished_content_type"] = "SCHEDULED"
+            if request.image_url:
+                # Photos are scheduled by attaching an unpublished upload.
+                upload = await self._page_request(
+                    "POST",
+                    f"{page_id}/photos",
+                    token,
+                    data={
+                        "url": str(request.image_url),
+                        "published": False,
+                        "temporary": True,
+                    },
+                )
+                if not upload.get("id"):
+                    raise InstagramAPIError("Photo upload did not return an id")
+                post["attached_media"] = [{"media_fbid": str(upload["id"])}]
+            response = await self._page_request(
+                "POST", f"{page_id}/feed", token, data=post
+            )
+
+        post_id = response.get("post_id") or response.get("id")
+        if not post_id:
+            raise InstagramAPIError("Facebook did not return a post id")
+        return PagePostResponse(
+            id=str(post_id),
+            status="scheduled" if scheduled else "published",
+            page_id=page_id,
+            scheduled_publish_time=scheduled,
+        )
+
+    async def check_cross_post(self, request: CrossPostRequest) -> Dict[str, str]:
+        """Check both destinations without publishing; return the Page."""
+        page = await self.get_facebook_page()
+        await self._validate_image_aspect_ratio(str(request.image_url))
+        return page
+
+    async def cross_post(self, request: CrossPostRequest) -> Dict[str, Any]:
+        """Publish an image to Instagram and Facebook, reporting each outcome."""
+        # Catch problems on either side before anything goes live.
+        await self.check_cross_post(request)
+
+        results: Dict[str, Any] = {}
+        for network, publish in (
+            ("instagram", lambda: self.publish_media(request.to_instagram())),
+            ("facebook", lambda: self.publish_page_post(request.to_facebook())),
+        ):
+            try:
+                response = await publish()
+                results[network] = {
+                    "success": True,
+                    **response.model_dump(mode="json"),
+                }
+            except Exception as e:
+                logger.error("Cross-post failed", network=network, error=str(e))
+                results[network] = {"success": False, "error": str(e)}
+        return results
 
     async def publish_reel(self, request: PublishReelRequest) -> PublishMediaResponse:
         """Publish an Instagram Reel (short video)."""

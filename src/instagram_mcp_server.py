@@ -22,11 +22,13 @@ from mcp.types import Prompt, Resource, TextContent, Tool
 from .config import get_settings
 from .instagram_client import InstagramAPIError, InstagramClient
 from .models.instagram_models import (
+    CrossPostRequest,
     InsightMetric,
     InsightPeriod,
     MCPToolResult,
     PublishCarouselRequest,
     PublishMediaRequest,
+    PublishPagePostRequest,
     PublishReelRequest,
     PublishStoryRequest,
     ReplyToCommentRequest,
@@ -196,6 +198,91 @@ class InstagramMCPServer:
                                 "description": "Alt text for image accessibility (optional)",
                             },
                         },
+                    },
+                ),
+                Tool(
+                    name="publish_facebook_post",
+                    description=(
+                        "Publish or schedule a post on the configured Facebook Page: "
+                        "text, a link, or one image. Without confirm=true it only "
+                        "returns a preview. Show the preview to the user and set "
+                        "confirm=true only after they approve it. If a call times "
+                        "out, check the Page before retrying to avoid duplicates."
+                    ),
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "message": {
+                                "type": "string",
+                                "description": "Post text (optional with link or image)",
+                            },
+                            "link": {
+                                "type": "string",
+                                "format": "uri",
+                                "description": (
+                                    "Link to attach. Cannot be combined with image_url."
+                                ),
+                            },
+                            "image_url": {
+                                "type": "string",
+                                "format": "uri",
+                                "description": "Public HTTPS URL of the image",
+                            },
+                            "scheduled_publish_time": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": (
+                                    "ISO 8601 time with UTC offset, 10 minutes to "
+                                    "30 days from now. Omit to publish immediately."
+                                ),
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Publish for real (default false)",
+                                "default": False,
+                            },
+                        },
+                    },
+                ),
+                Tool(
+                    name="cross_post",
+                    description=(
+                        "Publish one image with text to both Instagram and the "
+                        "configured Facebook Page, reporting each result separately. "
+                        "Without confirm=true it only checks both destinations and "
+                        "returns a preview. Show the preview to the user and set "
+                        "confirm=true only after they approve it. If one network "
+                        "fails, retry only that one with publish_media or "
+                        "publish_facebook_post."
+                    ),
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "image_url": {
+                                "type": "string",
+                                "format": "uri",
+                                "description": (
+                                    "Public HTTPS URL of a JPEG with ratio 1:1, "
+                                    "4:5 or 1.91:1"
+                                ),
+                            },
+                            "caption": {
+                                "type": "string",
+                                "description": "Text for both networks (max 2200)",
+                            },
+                            "facebook_message": {
+                                "type": "string",
+                                "description": (
+                                    "Different text for Facebook (optional)"
+                                ),
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Publish for real (default false)",
+                                "default": False,
+                            },
+                        },
+                        "required": ["image_url", "caption"],
                     },
                 ),
                 Tool(
@@ -1059,6 +1146,63 @@ class InstagramMCPServer:
                     result = MCPToolResult(
                         success=True,
                         data=response.model_dump(mode="json"),
+                        metadata={
+                            "tool": name,
+                            "timestamp": datetime.utcnow().isoformat(),
+                        },
+                    )
+
+                elif name == "publish_facebook_post":
+                    confirm = arguments.pop("confirm", False) is True
+                    request = PublishPagePostRequest(**arguments)
+                    if confirm:
+                        response = await instagram_client.publish_page_post(request)
+                        data = response.model_dump(mode="json")
+                    else:
+                        page = await instagram_client.get_facebook_page()
+                        data = {
+                            "status": "preview_not_published",
+                            "page": {"id": page["id"], "name": page["name"]},
+                            "post": request.model_dump(mode="json", exclude_none=True),
+                        }
+
+                    result = MCPToolResult(
+                        success=True,
+                        data=data,
+                        metadata={
+                            "tool": name,
+                            "timestamp": datetime.utcnow().isoformat(),
+                        },
+                    )
+
+                elif name == "cross_post":
+                    confirm = arguments.pop("confirm", False) is True
+                    request = CrossPostRequest(**arguments)
+                    failed: List[str] = []
+                    if confirm:
+                        data = await instagram_client.cross_post(request)
+                        failed = [n for n, r in data.items() if not r["success"]]
+                    else:
+                        page = await instagram_client.check_cross_post(request)
+                        data = {
+                            "status": "preview_not_published",
+                            "page": {"id": page["id"], "name": page["name"]},
+                            "instagram": request.to_instagram().model_dump(
+                                mode="json", exclude_none=True
+                            ),
+                            "facebook": request.to_facebook().model_dump(
+                                mode="json", exclude_none=True
+                            ),
+                        }
+
+                    result = MCPToolResult(
+                        success=not failed,
+                        data=data,
+                        error=(
+                            f"Failed on: {', '.join(failed)}. Retry only there."
+                            if failed
+                            else None
+                        ),
                         metadata={
                             "tool": name,
                             "timestamp": datetime.utcnow().isoformat(),

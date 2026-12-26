@@ -3,7 +3,7 @@ Pydantic models for Instagram API data structures.
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
@@ -245,6 +245,78 @@ class PublishMediaRequest(BaseModel):
         if bool(self.image_url) == bool(self.video_url):
             raise ValueError("Provide exactly one of image_url or video_url")
         return self
+
+
+class PublishPagePostRequest(BaseModel):
+    """Request to publish or schedule a Facebook Page post."""
+
+    message: Optional[str] = None
+    link: Optional[HttpUrl] = None
+    image_url: Optional[HttpUrl] = None
+    scheduled_publish_time: Optional[datetime] = None
+
+    @field_validator("scheduled_publish_time")
+    @classmethod
+    def validate_schedule_window(cls, v):
+        """Require a timezone and Meta's 10 minutes to 30 days window."""
+        if v is None:
+            return v
+        if v.tzinfo is None:
+            raise ValueError(
+                "scheduled_publish_time must include a UTC offset, "
+                "e.g. 2027-01-05T18:00:00+01:00"
+            )
+        delay = v - datetime.now(timezone.utc)
+        if not timedelta(minutes=10) <= delay <= timedelta(days=30):
+            raise ValueError(
+                "scheduled_publish_time must be 10 minutes to 30 days from now"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def require_content(self):
+        """Require some content, and at most one attachment type."""
+        if not ((self.message or "").strip() or self.link or self.image_url):
+            raise ValueError("Provide message, link or image_url")
+        if self.link and self.image_url:
+            raise ValueError(
+                "Provide link or image_url, not both; "
+                "put the link in message when posting an image"
+            )
+        return self
+
+
+class PagePostResponse(BaseModel):
+    """Result of publishing or scheduling a Facebook Page post."""
+
+    id: str
+    status: str
+    page_id: str
+    scheduled_publish_time: Optional[datetime] = None
+
+
+class CrossPostRequest(BaseModel):
+    """Request to publish one image to Instagram and a Facebook Page."""
+
+    image_url: HttpUrl
+    caption: str
+    facebook_message: Optional[str] = None
+
+    @field_validator("caption")
+    @classmethod
+    def validate_caption_length(cls, v):
+        """Validate caption length."""
+        return _validate_caption_length(v)
+
+    def to_instagram(self) -> PublishMediaRequest:
+        """Build the Instagram half of the cross-post."""
+        return PublishMediaRequest(image_url=self.image_url, caption=self.caption)
+
+    def to_facebook(self) -> PublishPagePostRequest:
+        """Build the Facebook half of the cross-post."""
+        return PublishPagePostRequest(
+            image_url=self.image_url, message=self.facebook_message or self.caption
+        )
 
 
 class PublishReelRequest(BaseModel):

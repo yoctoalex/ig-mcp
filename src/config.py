@@ -63,6 +63,18 @@ class InstagramMCPSettings(BaseSettings):
         ),
     )
 
+    # Facebook Page publishing (optional)
+    facebook_page_id: Optional[str] = Field(
+        None, description="Facebook Page ID used by the Page publishing tools"
+    )
+    facebook_page_access_token: Optional[str] = Field(
+        None,
+        description=(
+            "System user, user, or Page token with pages_manage_posts, "
+            "pages_read_engagement and pages_show_list"
+        ),
+    )
+
     # API Configuration
     instagram_api_version: str = Field("v19.0", description="Instagram API version")
     instagram_api_base_url: Optional[str] = Field(
