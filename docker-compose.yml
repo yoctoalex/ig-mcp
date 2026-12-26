@@ -17,5 +17,40 @@ services:
       MCP_HTTP_PORT: 8000
       MCP_HTTP_ALLOW_REMOTE: "true"
     ports:
-      # Loopback only. Put a TLS reverse proxy in front for remote access.
-      - "127.0.0.1:8001:8000"
+      # Loopback unless BIND_ADDRESS in .env names a LAN address.
+      - "${BIND_ADDRESS:-127.0.0.1}:8001:8000"
+
+  # Hosts post images at public URLs, which Instagram requires.
+  media:
+    build: ./media_server
+    container_name: instagram-mcp-media
+    restart: unless-stopped
+    # Listed one by one: this container faces the internet and must not
+    # receive the Instagram and Facebook credentials in .env.
+    environment:
+      MEDIA_UPLOAD_TOKEN: ${MEDIA_UPLOAD_TOKEN:-}
+      MEDIA_PUBLIC_BASE_URL: ${MEDIA_PUBLIC_BASE_URL:-}
+      MEDIA_TTL_DAYS: ${MEDIA_TTL_DAYS:-30}
+    volumes:
+      - media_data:/data
+    ports:
+      # Read-only images: point the public domain here.
+      - "${BIND_ADDRESS:-127.0.0.1}:8002:8080"
+      # Uploads: local network only, never expose to the internet.
+      - "${BIND_ADDRESS:-127.0.0.1}:8003:8081"
+    # Kept off the MCP server's network.
+    networks:
+      - media
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    pids_limit: 100
+
+networks:
+  media:
+
+volumes:
+  media_data:

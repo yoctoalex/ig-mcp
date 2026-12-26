@@ -27,6 +27,7 @@ A Model Context Protocol (MCP) server that provides seamless integration with In
 - **Publish Facebook Post** (`publish_facebook_post`): Text, link or image on a Facebook Page, immediate or scheduled. Previews unless `confirm=true`
 - **Delete Facebook Post** (`delete_facebook_post`): Remove a post from the Page. Previews unless `confirm=true`
 - **Cross Post** (`cross_post`): One image to Instagram and the Facebook Page, with a separate result for each. Previews unless `confirm=true`
+- **Image host** ([media_server](media_server/README.md)): Optional companion container that gives local images the public URL Instagram requires
 - These need `FACEBOOK_PAGE_ID` and `FACEBOOK_PAGE_ACCESS_TOKEN` (`pages_manage_posts`, `pages_read_engagement`, `pages_show_list`). Posts from an app in Development mode are visible only to people with a role on the app
 - **Get Container Status**: Poll media container processing (`FINISHED` / `IN_PROGRESS` / …)
 - **Get Media Comments** / **Get Comment** / **Get Comment Replies**: Read comments on posts
