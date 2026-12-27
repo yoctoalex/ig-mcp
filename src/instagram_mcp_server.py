@@ -312,6 +312,31 @@ class InstagramMCPServer:
                     },
                 ),
                 Tool(
+                    name="delete_instagram_media",
+                    description=(
+                        "Delete a post, Reel, Story or whole album from the "
+                        "configured Instagram account. Irreversible. Without "
+                        "confirm=true it only returns the media that would be "
+                        "deleted. Show it to the user and set confirm=true only "
+                        "after they approve it."
+                    ),
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "media_id": {
+                                "type": "string",
+                                "description": "Media ID, e.g. from get_media_posts",
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Delete for real (default false)",
+                                "default": False,
+                            },
+                        },
+                        "required": ["media_id"],
+                    },
+                ),
+                Tool(
                     name="cross_post",
                     description=(
                         "Publish one image, or one video as a Reel, to both "
@@ -1260,13 +1285,20 @@ class InstagramMCPServer:
                         },
                     )
 
-                elif name == "delete_facebook_post":
-                    post_id = arguments["post_id"]
+                elif name in ("delete_facebook_post", "delete_instagram_media"):
+                    if name == "delete_facebook_post":
+                        post_id = arguments["post_id"]
+                        read = instagram_client.get_page_post
+                        delete = instagram_client.delete_page_post
+                    else:
+                        post_id = arguments["media_id"]
+                        read = instagram_client.get_own_media
+                        delete = instagram_client.delete_media
                     if arguments.get("confirm") is True:
-                        post = await instagram_client.delete_page_post(post_id)
+                        post = await delete(post_id)
                         status = "deleted"
                     else:
-                        post = await instagram_client.get_page_post(post_id)
+                        post = await read(post_id)
                         status = "preview_not_deleted"
 
                     result = MCPToolResult(

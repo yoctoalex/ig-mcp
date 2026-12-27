@@ -400,3 +400,39 @@ async def test_delete_reel_only_from_own_page(reel_client):
 
     assert await reel_client.delete_page_post("777") == {"id": "777"}
     assert reel_client.client.delete.call_args.args[0].endswith("/v27.0/777")
+
+
+@pytest.fixture
+def media_client(client):
+    """Client whose configured account is @shop."""
+    client.get_profile_info = AsyncMock(return_value=MagicMock(username="shop"))
+    client.client.get.return_value = _response({"id": "55", "username": "shop"})
+    client.client.delete = AsyncMock(return_value=_response({"success": True}))
+    return client
+
+
+@pytest.mark.asyncio
+async def test_delete_instagram_media_previews_then_deletes(media_client):
+    media_client._cache["old"] = {"data": {}}
+
+    result = await _call(media_client, "delete_instagram_media", {"media_id": "55"})
+    assert result["data"]["status"] == "preview_not_deleted"
+    media_client.client.delete.assert_not_awaited()
+
+    result = await _call(
+        media_client, "delete_instagram_media", {"media_id": "55", "confirm": True}
+    )
+    assert result["data"]["status"] == "deleted"
+    call = media_client.client.delete.call_args
+    assert call.args[0] == "https://graph.facebook.com/v27.0/55"
+    assert call.kwargs["params"] == {"access_token": "system-token"}
+    assert not media_client._cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media", [{"id": "55", "username": "other"}, {"id": "55"}])
+async def test_delete_instagram_media_only_from_own_account(media_client, media):
+    media_client.client.get.return_value = _response(media)
+    with pytest.raises(InstagramAPIError, match="does not belong"):
+        await media_client.delete_media("55")
+    media_client.client.delete.assert_not_awaited()

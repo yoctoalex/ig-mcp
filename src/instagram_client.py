@@ -1303,6 +1303,40 @@ class InstagramClient:
             raise InstagramAPIError("Facebook did not confirm the deletion")
         return post
 
+    async def get_own_media(self, media_id: str) -> Dict[str, Any]:
+        """Return Instagram media after checking the configured account owns it."""
+        token = (self.settings.facebook_page_access_token or "").strip()
+        if not token:
+            raise InstagramAPIError(
+                "Deleting Instagram media needs FACEBOOK_PAGE_ACCESS_TOKEN with "
+                "instagram_basic and instagram_manage_contents."
+            )
+        profile = await self.get_profile_info()
+        # Read with the token that will delete, so a preview also proves access.
+        media = await self._page_request(
+            "GET",
+            media_id,
+            token,
+            params={"fields": "id,username,caption,media_type,permalink,timestamp"},
+        )
+        if not media.get("username") or media["username"] != profile.username:
+            raise InstagramAPIError(
+                f"Media {media_id} does not belong to @{profile.username}"
+            )
+        return media
+
+    async def delete_media(self, media_id: str) -> Dict[str, Any]:
+        """Delete an Instagram post, Reel, Story or album; return what it was."""
+        media = await self.get_own_media(media_id)
+        response = await self._page_request(
+            "DELETE", media_id, (self.settings.facebook_page_access_token or "").strip()
+        )
+        if response.get("success") is not True:
+            raise InstagramAPIError("Instagram did not confirm the deletion")
+        # Cached media lists may still contain it.
+        self._cache.clear()
+        return media
+
     async def check_cross_post(self, request: CrossPostRequest) -> Dict[str, str]:
         """Check both destinations without publishing; return the Page."""
         page = await self.get_facebook_page()
