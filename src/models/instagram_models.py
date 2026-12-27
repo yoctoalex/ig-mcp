@@ -247,6 +247,23 @@ class PublishMediaRequest(BaseModel):
         return self
 
 
+def _validate_schedule(v: Optional[datetime], max_days: int) -> Optional[datetime]:
+    """Require a UTC offset and a time within Meta's scheduling window."""
+    if v is None:
+        return v
+    if v.tzinfo is None:
+        raise ValueError(
+            "scheduled_publish_time must include a UTC offset, "
+            "e.g. 2027-01-05T18:00:00+01:00"
+        )
+    delay = v - datetime.now(timezone.utc)
+    if not timedelta(minutes=10) <= delay <= timedelta(days=max_days):
+        raise ValueError(
+            f"scheduled_publish_time must be 10 minutes to {max_days} days from now"
+        )
+    return v
+
+
 class PublishPagePostRequest(BaseModel):
     """Request to publish or schedule a Facebook Page post."""
 
@@ -258,20 +275,8 @@ class PublishPagePostRequest(BaseModel):
     @field_validator("scheduled_publish_time")
     @classmethod
     def validate_schedule_window(cls, v):
-        """Require a timezone and Meta's 10 minutes to 30 days window."""
-        if v is None:
-            return v
-        if v.tzinfo is None:
-            raise ValueError(
-                "scheduled_publish_time must include a UTC offset, "
-                "e.g. 2027-01-05T18:00:00+01:00"
-            )
-        delay = v - datetime.now(timezone.utc)
-        if not timedelta(minutes=10) <= delay <= timedelta(days=30):
-            raise ValueError(
-                "scheduled_publish_time must be 10 minutes to 30 days from now"
-            )
-        return v
+        """Validate the schedule window for Page posts."""
+        return _validate_schedule(v, max_days=30)
 
     @model_validator(mode="after")
     def require_content(self):
@@ -295,30 +300,6 @@ class PagePostResponse(BaseModel):
     scheduled_publish_time: Optional[datetime] = None
 
 
-class CrossPostRequest(BaseModel):
-    """Request to publish one image to Instagram and a Facebook Page."""
-
-    image_url: HttpUrl
-    caption: str
-    facebook_message: Optional[str] = None
-
-    @field_validator("caption")
-    @classmethod
-    def validate_caption_length(cls, v):
-        """Validate caption length."""
-        return _validate_caption_length(v)
-
-    def to_instagram(self) -> PublishMediaRequest:
-        """Build the Instagram half of the cross-post."""
-        return PublishMediaRequest(image_url=self.image_url, caption=self.caption)
-
-    def to_facebook(self) -> PublishPagePostRequest:
-        """Build the Facebook half of the cross-post."""
-        return PublishPagePostRequest(
-            image_url=self.image_url, message=self.facebook_message or self.caption
-        )
-
-
 class PublishReelRequest(BaseModel):
     """Request to publish an Instagram Reel."""
 
@@ -334,6 +315,55 @@ class PublishReelRequest(BaseModel):
     @classmethod
     def validate_caption_length(cls, v):
         return _validate_caption_length(v)
+
+
+class PublishPageReelRequest(BaseModel):
+    """Request to publish or schedule a Reel on a Facebook Page."""
+
+    video_url: HttpUrl
+    description: Optional[str] = None
+    scheduled_publish_time: Optional[datetime] = None
+
+    @field_validator("scheduled_publish_time")
+    @classmethod
+    def validate_schedule_window(cls, v):
+        """Validate the schedule window for Page Reels."""
+        return _validate_schedule(v, max_days=29)
+
+
+class CrossPostRequest(BaseModel):
+    """Request to publish one image or Reel to Instagram and a Facebook Page."""
+
+    image_url: Optional[HttpUrl] = None
+    video_url: Optional[HttpUrl] = None
+    caption: str
+    facebook_message: Optional[str] = None
+
+    @field_validator("caption")
+    @classmethod
+    def validate_caption_length(cls, v):
+        """Validate caption length."""
+        return _validate_caption_length(v)
+
+    @model_validator(mode="after")
+    def require_media_url(self):
+        """Require exactly one of image_url or video_url."""
+        if bool(self.image_url) == bool(self.video_url):
+            raise ValueError("Provide exactly one of image_url or video_url")
+        return self
+
+    def to_instagram(self) -> Union[PublishMediaRequest, PublishReelRequest]:
+        """Build the Instagram half of the cross-post."""
+        if self.video_url:
+            return PublishReelRequest(video_url=self.video_url, caption=self.caption)
+        return PublishMediaRequest(image_url=self.image_url, caption=self.caption)
+
+    def to_facebook(self) -> Union[PublishPagePostRequest, PublishPageReelRequest]:
+        """Build the Facebook half of the cross-post."""
+        text = self.facebook_message or self.caption
+        if self.video_url:
+            return PublishPageReelRequest(video_url=self.video_url, description=text)
+        return PublishPagePostRequest(image_url=self.image_url, message=text)
 
 
 class PublishStoryRequest(BaseModel):

@@ -7,8 +7,8 @@ import json
 import re
 from datetime import datetime, timedelta
 from io import BytesIO
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from typing import Any, Awaitable, Dict, List, Optional, Tuple
+from urllib.parse import urlencode, urlparse
 
 import httpx
 import structlog
@@ -43,6 +43,7 @@ from .models.instagram_models import (
     PublishMediaRequest,
     PublishMediaResponse,
     PublishPagePostRequest,
+    PublishPageReelRequest,
     PublishReelRequest,
     PublishStoryRequest,
     RateLimitInfo,
@@ -65,6 +66,7 @@ from .security_utils import (
 # per minute for videos, for no more than ~5 minutes.
 IMAGE_PROCESSING_TIMEOUT_SECONDS = 30
 VIDEO_PROCESSING_TIMEOUT_SECONDS = 300
+PAGE_REEL_POLL_INTERVAL_SECONDS = 10
 CONTAINER_POLL_INTERVAL_SECONDS = 5
 
 logger = structlog.get_logger(__name__)
@@ -105,6 +107,10 @@ class RateLimitExceeded(InstagramAPIError):
     """Exception raised when rate limit is exceeded."""
 
     pass
+
+
+class PageReelFailed(InstagramAPIError):
+    """Facebook reported that a Reel failed."""
 
 
 class InstagramClient:
@@ -1127,22 +1133,169 @@ class InstagramClient:
             scheduled_publish_time=scheduled,
         )
 
-    async def get_page_post(self, post_id: str) -> Dict[str, Any]:
-        """Return a post after checking it belongs to the configured Page."""
-        page = await self.get_facebook_page()
-        if not post_id.startswith(f"{page['id']}_"):
+    async def check_video_url(self, video_url: str) -> None:
+        """Check that Meta will be able to download the video."""
+        try:
+            safe_url = assert_safe_outbound_url(video_url, field_name="video_url")
+            response = await self.client.head(safe_url, follow_redirects=False)
+        except (ValueError, httpx.HTTPError) as e:
+            raise InstagramAPIError(f"Cannot reach video_url: {e}") from e
+        content_type = response.headers.get("content-type", "")
+        if response.status_code != 200 or not content_type.startswith("video/"):
             raise InstagramAPIError(
-                f"post_id must belong to the configured Page: {page['id']}_<number>"
+                "video_url must return a video file directly "
+                f"(got HTTP {response.status_code}, {content_type or 'no type'})"
             )
-        return await self._page_request(
-            "GET",
-            post_id,
-            page["access_token"],
-            params={"fields": "id,message,created_time,permalink_url"},
+
+    async def _wait_for_page_reel(
+        self,
+        video_id: str,
+        token: str,
+        phase: str,
+        done: Tuple[str, ...],
+        max_wait_seconds: float = VIDEO_PROCESSING_TIMEOUT_SECONDS,
+    ) -> bool:
+        """Poll a Page Reel until a phase is done; False if time runs out."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait_seconds
+        while True:
+            data = await self._page_request(
+                "GET", video_id, token, params={"fields": "status"}
+            )
+            status = data.get("status") or {}
+            for name in ("uploading_phase", "processing_phase", "publishing_phase"):
+                details = status.get(name) or {}
+                if "error" in (details.get("status"), details.get("publish_status")):
+                    error = (
+                        details.get("error") or details.get("errors") or "no details"
+                    )
+                    raise PageReelFailed(
+                        f"Facebook Reel {video_id} failed in {name}: {error}"
+                    )
+            if status.get("video_status") in ("error", "expired", "upload_failed"):
+                raise PageReelFailed(
+                    f"Facebook Reel {video_id} failed: {status['video_status']}"
+                )
+            details = status.get(phase) or {}
+            if details.get("publish_status") in done or details.get("status") in done:
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(PAGE_REEL_POLL_INTERVAL_SECONDS, remaining))
+
+    async def publish_page_reel(
+        self, request: PublishPageReelRequest
+    ) -> PagePostResponse:
+        """Publish or schedule a Reel on the Facebook Page."""
+        await self.check_video_url(str(request.video_url))
+        page = await self.get_facebook_page()
+        page_id, token = page["id"], page["access_token"]
+        scheduled = request.scheduled_publish_time
+        endpoint = f"{page_id}/video_reels"
+
+        start = await self._page_request(
+            "POST", endpoint, token, data={"upload_phase": "start"}
+        )
+        video_id = str(start.get("video_id") or "")
+        upload_url = str(start.get("upload_url") or "")
+        parsed = urlparse(upload_url)
+        # The Page token goes to this URL, so accept only Meta's upload host.
+        if (
+            not video_id
+            or parsed.scheme != "https"
+            or parsed.netloc != "rupload.facebook.com"
+        ):
+            raise InstagramAPIError("Facebook did not return a valid upload session")
+
+        try:
+            response = await self.client.post(
+                upload_url,
+                headers={
+                    "Authorization": f"OAuth {token}",
+                    "file_url": str(request.video_url),
+                },
+                timeout=VIDEO_PROCESSING_TIMEOUT_SECONDS,
+            )
+            uploaded = response.json()
+        except (httpx.HTTPError, json.JSONDecodeError) as e:
+            raise InstagramAPIError(
+                f"Facebook Reel upload failed: {type(e).__name__}"
+            ) from e
+        if uploaded.get("success") is not True:
+            details = uploaded.get("debug_info") or uploaded.get("error") or {}
+            raise InstagramAPIError(
+                "Facebook could not fetch the video: "
+                f"{details.get('message', 'no details')}"
+            )
+        if not await self._wait_for_page_reel(
+            video_id, token, "uploading_phase", ("complete", "completed")
+        ):
+            raise InstagramAPIError("Facebook Reel upload timed out; not published")
+
+        finish: Dict[str, Any] = {
+            "upload_phase": "finish",
+            "video_id": video_id,
+            "video_state": "SCHEDULED" if scheduled else "PUBLISHED",
+        }
+        if request.description:
+            finish["description"] = request.description
+        if scheduled:
+            finish["scheduled_publish_time"] = int(scheduled.timestamp())
+        finished = await self._page_request("POST", endpoint, token, data=finish)
+        if finished.get("success") is not True:
+            raise InstagramAPIError("Facebook did not accept the Reel")
+
+        target = "scheduled" if scheduled else "published"
+        try:
+            done = await self._wait_for_page_reel(
+                video_id, token, "publishing_phase", (target,)
+            )
+        except PageReelFailed:
+            raise
+        except InstagramAPIError as e:
+            # The Reel was accepted. Reporting a failed status check as a failed
+            # publish would invite a retry and a duplicate.
+            logger.warning("Reel status check failed", video_id=video_id, error=str(e))
+            done = False
+        return PagePostResponse(
+            id=video_id,
+            # Accepted by Facebook but still processing: do not publish again.
+            status=target if done else "processing",
+            page_id=page_id,
+            scheduled_publish_time=scheduled,
+        )
+
+    async def get_page_post(self, post_id: str) -> Dict[str, Any]:
+        """Return a post or Reel after checking it belongs to the Page."""
+        page = await self.get_facebook_page()
+        if post_id.startswith(f"{page['id']}_"):
+            return await self._page_request(
+                "GET",
+                post_id,
+                page["access_token"],
+                params={"fields": "id,message,created_time,permalink_url"},
+            )
+        if post_id.isdecimal():
+            reels = await self._page_request(
+                "GET",
+                f"{page['id']}/video_reels",
+                page["access_token"],
+                params={
+                    "fields": "id,description,created_time,permalink_url",
+                    "limit": 100,
+                },
+            )
+            for reel in reels.get("data", []):
+                if str(reel.get("id")) == post_id:
+                    return reel
+        raise InstagramAPIError(
+            f"No such post on the configured Page. Use {page['id']}_<number> for a "
+            "post, or the ID of one of its 100 latest Reels."
         )
 
     async def delete_page_post(self, post_id: str) -> Dict[str, Any]:
-        """Delete a post from the Facebook Page; return what was deleted."""
+        """Delete a post or Reel from the Page; return what was deleted."""
         post = await self.get_page_post(post_id)
         page = await self.get_facebook_page()
         response = await self._page_request("DELETE", post_id, page["access_token"])
@@ -1153,29 +1306,36 @@ class InstagramClient:
     async def check_cross_post(self, request: CrossPostRequest) -> Dict[str, str]:
         """Check both destinations without publishing; return the Page."""
         page = await self.get_facebook_page()
-        await self._validate_image_aspect_ratio(str(request.image_url))
+        if request.video_url:
+            await self.check_video_url(str(request.video_url))
+        else:
+            await self._validate_image_aspect_ratio(str(request.image_url))
         return page
 
     async def cross_post(self, request: CrossPostRequest) -> Dict[str, Any]:
-        """Publish an image to Instagram and Facebook, reporting each outcome."""
+        """Publish to Instagram and Facebook, reporting each outcome."""
         # Catch problems on either side before anything goes live.
         await self.check_cross_post(request)
 
-        results: Dict[str, Any] = {}
-        for network, publish in (
-            ("instagram", lambda: self.publish_media(request.to_instagram())),
-            ("facebook", lambda: self.publish_page_post(request.to_facebook())),
-        ):
+        async def outcome(network: str, publishing: Awaitable[Any]) -> Dict[str, Any]:
             try:
-                response = await publish()
-                results[network] = {
-                    "success": True,
-                    **response.model_dump(mode="json"),
-                }
+                response = await publishing
+                return {"success": True, **response.model_dump(mode="json")}
             except Exception as e:
                 logger.error("Cross-post failed", network=network, error=str(e))
-                results[network] = {"success": False, "error": str(e)}
-        return results
+                return {"success": False, "error": str(e)}
+
+        if request.video_url:
+            instagram = self.publish_reel(request.to_instagram())
+            facebook = self.publish_page_reel(request.to_facebook())
+        else:
+            instagram = self.publish_media(request.to_instagram())
+            facebook = self.publish_page_post(request.to_facebook())
+        # Together, because each side may spend minutes processing a video.
+        results = await asyncio.gather(
+            outcome("instagram", instagram), outcome("facebook", facebook)
+        )
+        return dict(zip(("instagram", "facebook"), results))
 
     async def publish_reel(self, request: PublishReelRequest) -> PublishMediaResponse:
         """Publish an Instagram Reel (short video)."""

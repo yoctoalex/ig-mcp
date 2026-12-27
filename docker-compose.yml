@@ -20,7 +20,7 @@ services:
       # Loopback unless BIND_ADDRESS in .env names a LAN address.
       - "${BIND_ADDRESS:-127.0.0.1}:8001:8000"
 
-  # Hosts post images at public URLs, which Instagram requires.
+  # Hosts post images and videos at public URLs, which Instagram requires.
   media:
     build: ./media_server
     container_name: instagram-mcp-media
@@ -34,7 +34,7 @@ services:
     volumes:
       - media_data:/data
     ports:
-      # Read-only images: point the public domain here.
+      # Read-only files: point the public domain here.
       - "${BIND_ADDRESS:-127.0.0.1}:8002:8080"
       # Uploads: local network only, never expose to the internet.
       - "${BIND_ADDRESS:-127.0.0.1}:8003:8081"
@@ -46,7 +46,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 768m
+    # Video conversion needs most of this.
+    mem_limit: 1536m
     pids_limit: 100
 
 networks:

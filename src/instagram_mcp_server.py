@@ -29,6 +29,7 @@ from .models.instagram_models import (
     PublishCarouselRequest,
     PublishMediaRequest,
     PublishPagePostRequest,
+    PublishPageReelRequest,
     PublishReelRequest,
     PublishStoryRequest,
     ReplyToCommentRequest,
@@ -245,9 +246,48 @@ class InstagramMCPServer:
                     },
                 ),
                 Tool(
+                    name="publish_facebook_reel",
+                    description=(
+                        "Publish or schedule a Reel on the configured Facebook Page. "
+                        "The video must be 9:16, 3 to 90 seconds. Without "
+                        "confirm=true it only returns a preview. Show the preview to "
+                        "the user and set confirm=true only after they approve it. "
+                        "Can take several minutes. If the status is 'processing' or a "
+                        "call times out, check the Page instead of retrying."
+                    ),
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "video_url": {
+                                "type": "string",
+                                "format": "uri",
+                                "description": "Public HTTPS URL of an MP4 file",
+                            },
+                            "description": {
+                                "type": "string",
+                                "description": "Text of the Reel (optional)",
+                            },
+                            "scheduled_publish_time": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": (
+                                    "ISO 8601 time with UTC offset, 10 minutes to "
+                                    "29 days from now. Omit to publish immediately."
+                                ),
+                            },
+                            "confirm": {
+                                "type": "boolean",
+                                "description": "Publish for real (default false)",
+                                "default": False,
+                            },
+                        },
+                        "required": ["video_url"],
+                    },
+                ),
+                Tool(
                     name="delete_facebook_post",
                     description=(
-                        "Delete a post from the configured Facebook Page. "
+                        "Delete a post or Reel from the configured Facebook Page. "
                         "Irreversible. Without confirm=true it only returns the post "
                         "that would be deleted. Show it to the user and set "
                         "confirm=true only after they approve it."
@@ -258,8 +298,8 @@ class InstagramMCPServer:
                             "post_id": {
                                 "type": "string",
                                 "description": (
-                                    "Post ID as returned by publish_facebook_post "
-                                    "(<page id>_<number>)"
+                                    "ID as returned by publish_facebook_post, "
+                                    "publish_facebook_reel or cross_post"
                                 ),
                             },
                             "confirm": {
@@ -274,13 +314,13 @@ class InstagramMCPServer:
                 Tool(
                     name="cross_post",
                     description=(
-                        "Publish one image with text to both Instagram and the "
-                        "configured Facebook Page, reporting each result separately. "
+                        "Publish one image, or one video as a Reel, to both "
+                        "Instagram and the configured Facebook Page, reporting each "
+                        "result separately. Videos can take several minutes. "
                         "Without confirm=true it only checks both destinations and "
                         "returns a preview. Show the preview to the user and set "
                         "confirm=true only after they approve it. If one network "
-                        "fails, retry only that one with publish_media or "
-                        "publish_facebook_post."
+                        "fails, retry only that one with its own publish tool."
                     ),
                     inputSchema={
                         "type": "object",
@@ -290,7 +330,15 @@ class InstagramMCPServer:
                                 "format": "uri",
                                 "description": (
                                     "Public HTTPS URL of a JPEG with ratio 1:1, "
-                                    "4:5 or 1.91:1"
+                                    "4:5 or 1.91:1. Give this or video_url."
+                                ),
+                            },
+                            "video_url": {
+                                "type": "string",
+                                "format": "uri",
+                                "description": (
+                                    "Public HTTPS URL of a 9:16 MP4, 3 to 90 "
+                                    "seconds. Give this or image_url."
                                 ),
                             },
                             "caption": {
@@ -309,7 +357,7 @@ class InstagramMCPServer:
                                 "default": False,
                             },
                         },
-                        "required": ["image_url", "caption"],
+                        "required": ["caption"],
                     },
                 ),
                 Tool(
@@ -1179,13 +1227,23 @@ class InstagramMCPServer:
                         },
                     )
 
-                elif name == "publish_facebook_post":
+                elif name in ("publish_facebook_post", "publish_facebook_reel"):
                     confirm = arguments.pop("confirm", False) is True
-                    request = PublishPagePostRequest(**arguments)
+                    is_reel = name == "publish_facebook_reel"
+                    if is_reel:
+                        request = PublishPageReelRequest(**arguments)
+                        publish = instagram_client.publish_page_reel
+                    else:
+                        request = PublishPagePostRequest(**arguments)
+                        publish = instagram_client.publish_page_post
                     if confirm:
-                        response = await instagram_client.publish_page_post(request)
+                        response = await publish(request)
                         data = response.model_dump(mode="json")
                     else:
+                        if is_reel:
+                            await instagram_client.check_video_url(
+                                str(request.video_url)
+                            )
                         page = await instagram_client.get_facebook_page()
                         data = {
                             "status": "preview_not_published",

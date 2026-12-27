@@ -9,6 +9,7 @@ import pytest
 from mcp.types import CallToolRequest, CallToolRequestParams
 from pydantic import ValidationError
 
+import src.instagram_client as client_module
 import src.instagram_mcp_server as server_module
 from src.config import reload_settings
 from src.instagram_client import InstagramAPIError, InstagramClient
@@ -16,6 +17,7 @@ from src.models.instagram_models import (
     CrossPostRequest,
     PublishMediaResponse,
     PublishPagePostRequest,
+    PublishPageReelRequest,
 )
 
 ENV = {
@@ -29,6 +31,7 @@ ENV = {
     "FACEBOOK_PAGE_ACCESS_TOKEN": "system-token",
 }
 IMAGE = "https://example.com/a.jpg"
+VIDEO = "https://example.com/a.mp4"
 
 
 @pytest.fixture
@@ -231,3 +234,169 @@ async def test_delete_rejects_ids_outside_the_page(client, post_id):
 
     assert result["success"] is False
     client.client.delete.assert_not_awaited()
+
+
+PAGE = {"id": "page1", "name": "Shop", "access_token": "page-token"}
+UPLOAD_URL = "https://rupload.facebook.com/video-upload/777"
+UPLOADED = {"status": {"uploading_phase": {"status": "complete"}}}
+
+
+def _publishing(status):
+    return {"status": {"publishing_phase": {"publish_status": status}}}
+
+
+@pytest.fixture
+def reel_client(client, monkeypatch):
+    """Client ready to publish a Reel; tests adjust the responses."""
+    monkeypatch.setattr(client_module, "PAGE_REEL_POLL_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(client_module, "assert_safe_outbound_url", lambda url, **_: url)
+    client._facebook_page = PAGE
+    client.client.head = AsyncMock(
+        return_value=MagicMock(status_code=200, headers={"content-type": "video/mp4"})
+    )
+    client.client.post.side_effect = [
+        _response({"video_id": "777", "upload_url": UPLOAD_URL}),
+        _response({"success": True}),
+        _response({"success": True}),
+    ]
+    client.client.get.side_effect = [
+        _response(UPLOADED),
+        _response(_publishing("not_published")),
+        _response(_publishing("published")),
+    ]
+    return client
+
+
+@pytest.mark.asyncio
+async def test_reel_is_uploaded_then_published(reel_client):
+    result = await reel_client.publish_page_reel(
+        PublishPageReelRequest(video_url=VIDEO, description="Hi")
+    )
+
+    start, upload, finish = reel_client.client.post.call_args_list
+    assert start.args[0] == "https://graph.facebook.com/v27.0/page1/video_reels"
+    assert start.kwargs["json"] == {"upload_phase": "start"}
+    assert upload.args[0] == UPLOAD_URL
+    assert upload.kwargs["headers"] == {
+        "Authorization": "OAuth page-token",
+        "file_url": VIDEO,
+    }
+    assert finish.kwargs["json"] == {
+        "upload_phase": "finish",
+        "video_id": "777",
+        "video_state": "PUBLISHED",
+        "description": "Hi",
+    }
+    assert (result.id, result.status) == ("777", "published")
+
+
+@pytest.mark.asyncio
+async def test_scheduled_reel(reel_client):
+    when = _soon(days=2)
+    reel_client.client.get.side_effect = [
+        _response(UPLOADED),
+        _response(_publishing("scheduled")),
+    ]
+    result = await reel_client.publish_page_reel(
+        PublishPageReelRequest(video_url=VIDEO, scheduled_publish_time=when)
+    )
+
+    finish = reel_client.client.post.call_args.kwargs["json"]
+    assert finish["video_state"] == "SCHEDULED"
+    assert finish["scheduled_publish_time"] == int(when.timestamp())
+    assert result.status == "scheduled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url", ["https://evil.example/video-upload/777", "http://rupload.facebook.com/7"]
+)
+async def test_page_token_is_only_sent_to_meta(reel_client, url):
+    reel_client.client.post.side_effect = [
+        _response({"video_id": "777", "upload_url": url})
+    ]
+    with pytest.raises(InstagramAPIError, match="valid upload session"):
+        await reel_client.publish_page_reel(PublishPageReelRequest(video_url=VIDEO))
+    assert reel_client.client.post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_upload_is_not_published(reel_client):
+    reel_client.client.post.side_effect = [
+        _response({"video_id": "777", "upload_url": UPLOAD_URL}),
+        _response({"debug_info": {"message": "bad file"}}),
+    ]
+    with pytest.raises(InstagramAPIError, match="bad file"):
+        await reel_client.publish_page_reel(PublishPageReelRequest(video_url=VIDEO))
+    assert reel_client.client.post.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_rejected_reel_raises(reel_client):
+    failed = {
+        "status": {
+            "processing_phase": {"status": "error", "error": {"message": "ratio"}}
+        }
+    }
+    reel_client.client.get.side_effect = [_response(UPLOADED), _response(failed)]
+    with pytest.raises(InstagramAPIError, match="ratio"):
+        await reel_client.publish_page_reel(PublishPageReelRequest(video_url=VIDEO))
+
+
+@pytest.mark.asyncio
+async def test_status_check_error_after_publishing_is_not_a_failure(reel_client):
+    error = {"error": {"message": "temporary", "code": 2}}
+    reel_client.client.get.side_effect = [_response(UPLOADED), _response(error)]
+    result = await reel_client.publish_page_reel(
+        PublishPageReelRequest(video_url=VIDEO)
+    )
+    assert (result.id, result.status) == ("777", "processing")
+
+
+@pytest.mark.asyncio
+async def test_unreachable_video_publishes_nothing(reel_client):
+    reel_client.client.head.return_value = MagicMock(
+        status_code=200, headers={"content-type": "text/html"}
+    )
+    for name in ("publish_facebook_reel", "cross_post"):
+        arguments = {"video_url": VIDEO, "caption": "Hi", "confirm": True}
+        result = await _call(reel_client, name, arguments)
+        assert "video file directly" in result["error"]
+    reel_client.client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["publish_facebook_reel", "cross_post"])
+async def test_video_tools_only_preview_without_confirm(reel_client, name):
+    result = await _call(reel_client, name, {"video_url": VIDEO, "caption": "Hi"})
+    assert result["data"]["status"] == "preview_not_published"
+    reel_client.client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cross_post_video_uses_reels_on_both(reel_client):
+    reel_client.publish_reel = AsyncMock(
+        return_value=PublishMediaResponse(id="m1", status="published")
+    )
+    result = await reel_client.cross_post(
+        CrossPostRequest(video_url=VIDEO, caption="Hi", facebook_message="Hello")
+    )
+
+    assert reel_client.publish_reel.await_args.args[0].caption == "Hi"
+    finish = reel_client.client.post.call_args.kwargs["json"]
+    assert finish["description"] == "Hello"
+    assert (result["instagram"]["id"], result["facebook"]["id"]) == ("m1", "777")
+
+
+@pytest.mark.asyncio
+async def test_delete_reel_only_from_own_page(reel_client):
+    reel_client.client.get.side_effect = None
+    reel_client.client.get.return_value = _response({"data": [{"id": "777"}]})
+    reel_client.client.delete = AsyncMock(return_value=_response({"success": True}))
+
+    with pytest.raises(InstagramAPIError, match="No such post"):
+        await reel_client.delete_page_post("778")
+    reel_client.client.delete.assert_not_awaited()
+
+    assert await reel_client.delete_page_post("777") == {"id": "777"}
+    assert reel_client.client.delete.call_args.args[0].endswith("/v27.0/777")

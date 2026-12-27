@@ -1,15 +1,18 @@
-"""Tests for the companion image host."""
+"""Tests for the companion media host."""
 
 import io
 import os
+import shutil
+import subprocess
 import time
 
 import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
+import media_server.app as media_app
 from media_server.app import (
-    MAX_UPLOAD_BYTES,
+    MAX_IMAGE_BYTES,
     create_public_app,
     create_upload_app,
     delete_expired,
@@ -17,6 +20,7 @@ from media_server.app import (
 
 TOKEN = "t" * 32
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+VIDEO = b"\0\0\0\x18ftypmp42" + b"x" * 100
 
 
 @pytest.fixture
@@ -91,7 +95,7 @@ def test_upload_and_delete_need_the_token(clients, tmp_path, headers):
         (b"<svg xmlns='http://www.w3.org/2000/svg'/>", 400),
         (_image("GIF"), 400),
         (_image()[:200], 400),
-        (b"x" * (MAX_UPLOAD_BYTES + 1), 413),
+        (b"x" * (MAX_IMAGE_BYTES + 1), 413),
     ],
 )
 def test_bad_uploads_are_rejected(clients, tmp_path, data, status):
@@ -118,3 +122,75 @@ def test_only_expired_images_are_deleted(tmp_path):
     assert old.exists()
     delete_expired(tmp_path, 30)
     assert not old.exists() and new.exists()
+
+
+def test_video_is_converted_and_served_with_ranges(clients, tmp_path, monkeypatch):
+    public, upload = clients
+
+    def convert(source, target):
+        assert source.read_bytes() == VIDEO
+        target.write_bytes(b"converted")
+
+    monkeypatch.setattr(media_app, "convert_video", convert)
+    monkeypatch.setattr(media_app, "probe_video", lambda path: (1080, 1920, 12.04))
+    response = upload.post("/upload", content=VIDEO, headers=AUTH)
+
+    body = response.json()
+    assert response.status_code == 201
+    assert body["url"].endswith(".mp4")
+    assert (body["type"], body["seconds"], body["reel_problems"]) == ("video", 12.0, [])
+    result = public.get("/" + body["name"], headers={"Range": "bytes=0-3"})
+    assert (result.status_code, result.content) == (206, b"conv")
+    assert result.headers["content-type"] == "video/mp4"
+    assert [p.name for p in tmp_path.iterdir()] == [body["name"]]
+
+
+def test_failed_conversion_leaves_nothing_behind(clients, tmp_path, monkeypatch):
+    _, upload = clients
+
+    def convert(source, target):
+        target.write_bytes(b"half")
+        raise media_app.BadMedia("broken")
+
+    monkeypatch.setattr(media_app, "convert_video", convert)
+    response = upload.post("/upload", content=VIDEO, headers=AUTH)
+    assert (response.status_code, response.json()) == (400, {"error": "broken"})
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "video,count",
+    [
+        ((1080, 1920, 30), 0),
+        ((1920, 1080, 30), 1),
+        ((360, 640, 30), 1),
+        ((1080, 1920, 2), 1),
+        ((1080, 1920, 91), 1),
+    ],
+)
+def test_reel_problems(video, count):
+    assert len(media_app.reel_problems(*video)) == count
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_real_conversion(clients, tmp_path):
+    _, upload = clients
+    source = tmp_path / "source.mov"
+    subprocess.run(
+        [
+            *("ffmpeg", "-v", "error", "-f", "lavfi", "-i"),
+            "testsrc2=size=1081x1923:rate=50:duration=4",
+            *("-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264"),
+            *("-pix_fmt", "yuv444p", "-metadata", "location=+50.0+019.9/"),
+            str(source),
+        ],
+        check=True,
+    )
+    response = upload.post("/upload", content=source.read_bytes(), headers=AUTH)
+    body = response.json()
+    assert response.status_code == 201, body
+    assert (body["width"], body["height"], body["reel_problems"]) == (1080, 1922, [])
+
+    data = (tmp_path / body["name"]).read_bytes()
+    assert data.index(b"moov") < data.index(b"mdat")
+    assert b"elst" not in data and b"+50.0" not in data
