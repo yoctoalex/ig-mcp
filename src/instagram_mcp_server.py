@@ -21,6 +21,7 @@ from mcp.types import Prompt, Resource, TextContent, Tool
 
 from .config import get_settings
 from .instagram_client import InstagramAPIError, InstagramClient
+from .media_upload import prepare_upload
 from .models.instagram_models import (
     CrossPostRequest,
     InsightMetric,
@@ -44,6 +45,23 @@ ACCOUNT_ONLY_INSIGHT_METRICS = frozenset({InsightMetric.WEBSITE_CLICKS})
 MEDIA_INSIGHT_METRIC_NAMES: List[str] = [
     m.value for m in InsightMetric if m not in ACCOUNT_ONLY_INSIGHT_METRICS
 ]
+
+# Tools that publish to Instagram, named after the client methods they call.
+INSTAGRAM_PUBLISH_REQUESTS = {
+    "publish_media": PublishMediaRequest,
+    "publish_reel": PublishReelRequest,
+    "publish_story": PublishStoryRequest,
+    "publish_carousel": PublishCarouselRequest,
+}
+PREVIEW_NOTE = (
+    "Without confirm=true it only checks the media and returns a preview. Show the "
+    "preview to the user and set confirm=true only after they approve it."
+)
+CONFIRM_PROPERTY = {
+    "type": "boolean",
+    "description": "Publish for real (default false)",
+    "default": False,
+}
 
 # Global Instagram client
 instagram_client: Optional[InstagramClient] = None
@@ -157,16 +175,31 @@ class InstagramMCPServer:
                     },
                 ),
                 Tool(
+                    name="upload_media",
+                    description=(
+                        "Get a one-time key and command for uploading local files, "
+                        "because the publish tools need public URLs. This tool does "
+                        "not receive files: run the returned curl command yourself. "
+                        "One upload takes up to 10 files: JPEG, PNG or WebP up to "
+                        "20 MB each, MP4 or MOV up to 500 MB in total. If any file is "
+                        "rejected, none is saved. Uploaded files are public to anyone "
+                        "with the URL."
+                    ),
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+                Tool(
                     name="publish_media",
                     description=(
                         "Publish a feed photo, or a video as a Reel shared to feed. "
                         "For Reels-specific options use publish_reel; for Stories use "
                         "publish_story; for albums use publish_carousel. "
-                        "Images are aspect-ratio validated before upload."
+                        "Images are aspect-ratio validated before upload. "
+                        + PREVIEW_NOTE
                     ),
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "confirm": CONFIRM_PROPERTY,
                             "image_url": {
                                 "type": "string",
                                 "format": "uri",
@@ -389,11 +422,12 @@ class InstagramMCPServer:
                     name="publish_reel",
                     description=(
                         "Publish an Instagram Reel (short video). Waits for video "
-                        "processing by default before media_publish."
+                        "processing by default before media_publish. " + PREVIEW_NOTE
                     ),
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "confirm": CONFIRM_PROPERTY,
                             "video_url": {
                                 "type": "string",
                                 "format": "uri",
@@ -436,11 +470,12 @@ class InstagramMCPServer:
                     name="publish_story",
                     description=(
                         "Publish an Instagram Story (image or video). Stories expire "
-                        "after about 24 hours."
+                        "after about 24 hours. " + PREVIEW_NOTE
                     ),
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "confirm": CONFIRM_PROPERTY,
                             "image_url": {
                                 "type": "string",
                                 "format": "uri",
@@ -465,11 +500,13 @@ class InstagramMCPServer:
                     name="publish_carousel",
                     description=(
                         "Publish a carousel/album (2–10 images and/or videos). "
-                        "Creates child containers, a CAROUSEL parent, then publishes."
+                        "Creates child containers, a CAROUSEL parent, then publishes. "
+                        + PREVIEW_NOTE
                     ),
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "confirm": CONFIRM_PROPERTY,
                             "items": {
                                 "type": "array",
                                 "minItems": 2,
@@ -1239,13 +1276,33 @@ class InstagramMCPServer:
                         },
                     )
 
-                elif name == "publish_media":
-                    request = PublishMediaRequest(**arguments)
-                    response = await instagram_client.publish_media(request)
+                elif name == "upload_media":
+                    result = MCPToolResult(
+                        success=True,
+                        data=prepare_upload(instagram_client.settings),
+                        metadata={
+                            "tool": name,
+                            "timestamp": datetime.utcnow().isoformat(),
+                        },
+                    )
+
+                elif name in INSTAGRAM_PUBLISH_REQUESTS:
+                    confirm = arguments.pop("confirm", False) is True
+                    request = INSTAGRAM_PUBLISH_REQUESTS[name](**arguments)
+                    if confirm:
+                        response = await getattr(instagram_client, name)(request)
+                        data = response.model_dump(mode="json")
+                    else:
+                        username = await instagram_client.check_publish(request)
+                        data = {
+                            "status": "preview_not_published",
+                            "account": username,
+                            "post": request.model_dump(mode="json", exclude_none=True),
+                        }
 
                     result = MCPToolResult(
                         success=True,
-                        data=response.model_dump(mode="json"),
+                        data=data,
                         metadata={
                             "tool": name,
                             "timestamp": datetime.utcnow().isoformat(),
@@ -1266,8 +1323,8 @@ class InstagramMCPServer:
                         data = response.model_dump(mode="json")
                     else:
                         if is_reel:
-                            await instagram_client.check_video_url(
-                                str(request.video_url)
+                            await instagram_client.check_media_url(
+                                str(request.video_url), "video"
                             )
                         page = await instagram_client.get_facebook_page()
                         data = {
@@ -1338,45 +1395,6 @@ class InstagramMCPServer:
                             if failed
                             else None
                         ),
-                        metadata={
-                            "tool": name,
-                            "timestamp": datetime.utcnow().isoformat(),
-                        },
-                    )
-
-                elif name == "publish_reel":
-                    request = PublishReelRequest(**arguments)
-                    response = await instagram_client.publish_reel(request)
-
-                    result = MCPToolResult(
-                        success=True,
-                        data=response.model_dump(mode="json"),
-                        metadata={
-                            "tool": name,
-                            "timestamp": datetime.utcnow().isoformat(),
-                        },
-                    )
-
-                elif name == "publish_story":
-                    request = PublishStoryRequest(**arguments)
-                    response = await instagram_client.publish_story(request)
-
-                    result = MCPToolResult(
-                        success=True,
-                        data=response.model_dump(mode="json"),
-                        metadata={
-                            "tool": name,
-                            "timestamp": datetime.utcnow().isoformat(),
-                        },
-                    )
-
-                elif name == "publish_carousel":
-                    request = PublishCarouselRequest(**arguments)
-                    response = await instagram_client.publish_carousel(request)
-
-                    result = MCPToolResult(
-                        success=True,
-                        data=response.model_dump(mode="json"),
                         metadata={
                             "tool": name,
                             "timestamp": datetime.utcnow().isoformat(),

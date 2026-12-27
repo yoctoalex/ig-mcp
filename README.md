@@ -24,6 +24,8 @@ A Model Context Protocol (MCP) server that provides seamless integration with In
 - **Publish Reel**: Short-form Reel with optional cover / share_to_feed
 - **Publish Story**: 24h Story (image or video)
 - **Publish Carousel**: Album of 2–10 images/videos
+- **Preview first**: Instagram publish tools only return a preview unless `confirm=true`
+- **Upload Media** (`upload_media`): One-time key for uploading local files to the media host, without sharing its token
 - **Publish Facebook Post** (`publish_facebook_post`): Text, link or image on a Facebook Page, immediate or scheduled. Previews unless `confirm=true`
 - **Publish Facebook Reel** (`publish_facebook_reel`): 9:16 video of 3 to 90 seconds, immediate or scheduled. Previews unless `confirm=true`
 - **Delete Facebook Post** (`delete_facebook_post`): Remove a post or Reel from the Page. Previews unless `confirm=true`

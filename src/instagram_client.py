@@ -7,7 +7,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from io import BytesIO
-from typing import Any, Awaitable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -1133,17 +1133,42 @@ class InstagramClient:
             scheduled_publish_time=scheduled,
         )
 
-    async def check_video_url(self, video_url: str) -> None:
-        """Check that Meta will be able to download the video."""
+    async def check_publish(
+        self,
+        request: Union[
+            PublishMediaRequest,
+            PublishReelRequest,
+            PublishStoryRequest,
+            PublishCarouselRequest,
+        ],
+    ) -> str:
+        """Check the media without publishing; return the account's username."""
+        if isinstance(request, PublishCarouselRequest):
+            for number, item in enumerate(request.items, 1):
+                try:
+                    await self.check_media_url(str(item.url), item.type.value.lower())
+                except InstagramAPIError as e:
+                    raise InstagramAPIError(f"Carousel item {number}: {e}") from e
+        elif request.video_url:
+            await self.check_media_url(str(request.video_url), "video")
+        elif isinstance(request, PublishMediaRequest):
+            await self._validate_image_aspect_ratio(str(request.image_url))
+        else:
+            await self.check_media_url(str(request.image_url), "image")
+        profile = await self.get_profile_info()
+        return profile.username
+
+    async def check_media_url(self, url: str, kind: str) -> None:
+        """Check that Meta will be able to download an "image" or a "video"."""
         try:
-            safe_url = assert_safe_outbound_url(video_url, field_name="video_url")
+            safe_url = assert_safe_outbound_url(url, field_name=f"{kind}_url")
             response = await self.client.head(safe_url, follow_redirects=False)
         except (ValueError, httpx.HTTPError) as e:
-            raise InstagramAPIError(f"Cannot reach video_url: {e}") from e
+            raise InstagramAPIError(f"Cannot reach the {kind} URL: {e}") from e
         content_type = response.headers.get("content-type", "")
-        if response.status_code != 200 or not content_type.startswith("video/"):
+        if response.status_code != 200 or not content_type.startswith(f"{kind}/"):
             raise InstagramAPIError(
-                "video_url must return a video file directly "
+                f"The URL must return the {kind} file directly "
                 f"(got HTTP {response.status_code}, {content_type or 'no type'})"
             )
 
@@ -1188,7 +1213,7 @@ class InstagramClient:
         self, request: PublishPageReelRequest
     ) -> PagePostResponse:
         """Publish or schedule a Reel on the Facebook Page."""
-        await self.check_video_url(str(request.video_url))
+        await self.check_media_url(str(request.video_url), "video")
         page = await self.get_facebook_page()
         page_id, token = page["id"], page["access_token"]
         scheduled = request.scheduled_publish_time
@@ -1341,7 +1366,7 @@ class InstagramClient:
         """Check both destinations without publishing; return the Page."""
         page = await self.get_facebook_page()
         if request.video_url:
-            await self.check_video_url(str(request.video_url))
+            await self.check_media_url(str(request.video_url), "video")
         else:
             await self._validate_image_aspect_ratio(str(request.image_url))
         return page

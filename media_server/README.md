@@ -7,7 +7,7 @@ to the MCP server.
 | Port | Purpose | Exposure |
 | ---- | ------- | -------- |
 | 8002 | `GET /<name>`, `GET /healthz` | Point the public HTTPS domain here |
-| 8003 | `POST /upload`, `DELETE /<name>`, bearer token required | Local network only |
+| 8003 | `POST /upload`, `DELETE /<name>`, bearer token or one-time key required | Local network only |
 
 Set `MEDIA_PUBLIC_BASE_URL` and `MEDIA_UPLOAD_TOKEN` in `.env`.
 
@@ -26,6 +26,11 @@ curl -F "files=@1.png" -F "files=@2.png" -F "files=@3.png" \
 
 The response lists the results in the same order under `files`. If any file is
 rejected, none is saved.
+
+MCP clients do not need the token. The `upload_media` tool gives them a key for
+this endpoint that works for one successful upload within 15 minutes and cannot
+delete files. The client sends the files itself, so it needs a shell and access to
+port 8003.
 
 - **Images:** JPEG, PNG or WebP up to 20 MB. Stored as JPEG, at most 1440 px
   wide. Transparency becomes white.

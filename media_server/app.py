@@ -2,10 +2,13 @@
 
 Two listeners share one directory:
 - PUBLIC_PORT serves files read-only and is safe to expose to the internet.
-- UPLOAD_PORT accepts uploads with a bearer token; keep it on the local network.
+- UPLOAD_PORT accepts uploads with a bearer token or a one-time key; keep it on
+  the local network.
 """
 
 import asyncio
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -167,6 +170,23 @@ async def read_chunks(file: UploadFile) -> AsyncIterator[bytes]:
         yield chunk
 
 
+def upload_key_expiry(key: str, token: str) -> int:
+    """Return when a one-time upload key expires, or 0 if it is not valid.
+
+    Keys are "once.<unix time>.<random>.<HMAC-SHA256 of the rest>", signed with
+    the upload token by the MCP server.
+    """
+    payload, _, signature = key.rpartition(".")
+    expected = hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return 0
+    prefix, _, rest = payload.partition(".")
+    expires = rest.partition(".")[0]
+    if prefix != "once" or not expires.isdecimal() or int(expires) <= time.time():
+        return 0
+    return int(expires)
+
+
 def create_public_app(directory: Path) -> Starlette:
     """Read-only app: one file by its unguessable name, no listing."""
 
@@ -197,6 +217,7 @@ def create_upload_app(
     expected = f"Bearer {token}".encode()
     # One conversion at a time keeps memory use bounded.
     video_slot = asyncio.Semaphore(1)
+    used_keys: dict[str, int] = {}
 
     def unauthorized(request: Request) -> Response | None:
         provided = request.headers.get("authorization", "").encode()
@@ -290,8 +311,29 @@ def create_upload_app(
         return JSONResponse({"files": saved}, status_code=201)
 
     async def upload(request: Request) -> Response:
-        if denied := unauthorized(request):
+        denied = unauthorized(request)
+        if not denied:
+            return await store_upload(request)
+
+        key = request.headers.get("authorization", "").removeprefix("Bearer ")
+        expires = upload_key_expiry(key, token)
+        for old in [k for k, expiry in used_keys.items() if expiry <= time.time()]:
+            del used_keys[old]
+        if not expires or key in used_keys:
             return denied
+        # Claimed before reading the body, so parallel requests cannot share it.
+        used_keys[key] = expires
+        stored = False
+        try:
+            response = await store_upload(request)
+            stored = response.status_code == 201
+            return response
+        finally:
+            # A failed upload may be corrected and sent again.
+            if not stored:
+                used_keys.pop(key, None)
+
+    async def store_upload(request: Request) -> Response:
         delete_expired(directory, ttl_days)
         content_type = request.headers.get("content-type", "")
         if content_type.lower().startswith("multipart/form-data"):

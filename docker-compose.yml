@@ -16,6 +16,8 @@ services:
       MCP_HTTP_HOST: 0.0.0.0
       MCP_HTTP_PORT: 8000
       MCP_HTTP_ALLOW_REMOTE: "true"
+      # Where clients of upload_media send files: the media host's upload port.
+      MEDIA_UPLOAD_URL: ${MEDIA_UPLOAD_URL:-http://${BIND_ADDRESS:-127.0.0.1}:8003}
     ports:
       # Loopback unless BIND_ADDRESS in .env names a LAN address.
       - "${BIND_ADDRESS:-127.0.0.1}:8001:8000"

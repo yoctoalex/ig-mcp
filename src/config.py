@@ -75,6 +75,14 @@ class InstagramMCPSettings(BaseSettings):
         ),
     )
 
+    # Companion media host (optional)
+    media_upload_token: Optional[str] = Field(
+        None, description="Upload token of the media host, used to sign upload keys"
+    )
+    media_upload_url: Optional[str] = Field(
+        None, description="Upload address of the media host, as clients reach it"
+    )
+
     # API Configuration
     instagram_api_version: str = Field("v19.0", description="Instagram API version")
     instagram_api_base_url: Optional[str] = Field(
