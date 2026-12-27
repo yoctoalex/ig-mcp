@@ -194,3 +194,42 @@ def test_real_conversion(clients, tmp_path):
     data = (tmp_path / body["name"]).read_bytes()
     assert data.index(b"moov") < data.index(b"mdat")
     assert b"elst" not in data and b"+50.0" not in data
+
+
+def _form(*contents):
+    return [("files", (f"{n}.png", data)) for n, data in enumerate(contents, 1)]
+
+
+def test_batch_keeps_order(clients, tmp_path):
+    public, upload = clients
+    sizes = [(100, 100), (200, 200), (300, 300)]
+    files = _form(*(_image(size=size) for size in sizes))
+    response = upload.post("/upload", files=files, headers=AUTH)
+
+    assert response.status_code == 201
+    saved = response.json()["files"]
+    assert [f["source"] for f in saved] == ["1.png", "2.png", "3.png"]
+    assert [(f["width"], f["height"]) for f in saved] == sizes
+    assert all(public.get("/" + f["name"]).status_code == 200 for f in saved)
+    assert len(list(tmp_path.iterdir())) == 3
+
+
+@pytest.mark.parametrize(
+    "bad,status", [(b"not an image", 400), (b"x" * (MAX_IMAGE_BYTES + 1), 413)]
+)
+def test_batch_saves_nothing_if_one_file_is_bad(clients, tmp_path, bad, status):
+    _, upload = clients
+    response = upload.post("/upload", files=_form(_image(), bad), headers=AUTH)
+    assert response.status_code == status
+    assert response.json()["error"].startswith("2.png: ")
+    assert not list(tmp_path.iterdir())
+
+
+def test_batch_limits_and_auth(clients, tmp_path, monkeypatch):
+    _, upload = clients
+    files = _form(*[_image(size=(10, 10))] * 11)
+    assert upload.post("/upload", files=files, headers=AUTH).status_code == 400
+    assert upload.post("/upload", files=files[:2]).status_code == 401
+    monkeypatch.setattr(media_app, "MAX_VIDEO_BYTES", 50)
+    assert upload.post("/upload", files=files[:2], headers=AUTH).status_code == 413
+    assert not list(tmp_path.iterdir())

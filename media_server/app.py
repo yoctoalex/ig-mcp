@@ -15,11 +15,13 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import AsyncIterable, AsyncIterator
 
 import uvicorn
 from PIL import Image, ImageOps
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
@@ -28,6 +30,8 @@ PUBLIC_PORT = 8080
 UPLOAD_PORT = 8081
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_VIDEO_BYTES = 500 * 1024 * 1024
+# An Instagram carousel holds up to 10 items.
+MAX_FILES = 10
 MAX_PIXELS = 50_000_000
 # Instagram scales anything wider down to 1440 px and rejects files over 8 MB.
 MAX_WIDTH = 1440
@@ -50,6 +54,14 @@ REEL_MIN_SIZE = (540, 960)
 
 class BadMedia(ValueError):
     """The upload is not a file this service accepts."""
+
+    status_code = 400
+
+
+class TooLarge(BadMedia):
+    """The upload is over the size limit."""
+
+    status_code = 413
 
 
 def to_jpeg(data: bytes) -> tuple[bytes, int, int]:
@@ -149,6 +161,12 @@ def delete_expired(directory: Path, ttl_days: int) -> None:
             path.unlink(missing_ok=True)
 
 
+async def read_chunks(file: UploadFile) -> AsyncIterator[bytes]:
+    """Yield an uploaded file in pieces."""
+    while chunk := await file.read(1024 * 1024):
+        yield chunk
+
+
 def create_public_app(directory: Path) -> Starlette:
     """Read-only app: one file by its unguessable name, no listing."""
 
@@ -204,51 +222,84 @@ def create_upload_app(
             "reel_problems": reel_problems(width, height, seconds),
         }
 
-    async def upload(request: Request) -> Response:
-        if denied := unauthorized(request):
-            return denied
+    async def save(chunks: AsyncIterable[bytes]) -> dict:
+        """Validate, convert and store one file."""
         stem = secrets.token_urlsafe(16)
         source = directory / f"{stem}.upload.part"
         partial = directory / f"{stem}.part"
         try:
             size = 0
             head = b""
+            is_video = False
             with source.open("wb") as file:
-                async for chunk in request.stream():
+                async for chunk in chunks:
                     size += len(chunk)
-                    head = (head + chunk[:12])[:12] if len(head) < 12 else head
-                    is_video = head[4:8] == b"ftyp"
-                    limit = MAX_VIDEO_BYTES if is_video else MAX_IMAGE_BYTES
-                    if size > limit:
-                        return JSONResponse(
-                            {"error": "Over 20 MB for images or 500 MB for videos"},
-                            status_code=413,
-                        )
+                    if len(head) < 12:
+                        head = (head + chunk[:12])[:12]
+                        # MP4 and MOV files start with an "ftyp" box.
+                        is_video = head[4:8] == b"ftyp"
+                    if size > (MAX_VIDEO_BYTES if is_video else MAX_IMAGE_BYTES):
+                        raise TooLarge("Over 20 MB for images or 500 MB for videos")
                     file.write(chunk)
 
-            # MP4 and MOV files start with an "ftyp" box.
-            is_video = head[4:8] == b"ftyp"
-            store = store_video if is_video else store_image
-            try:
-                details = await store(source, partial)
-            except BadMedia as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-
-            delete_expired(directory, ttl_days)
+            details = await (store_video if is_video else store_image)(source, partial)
             name = stem + (".mp4" if is_video else ".jpg")
             partial.replace(directory / name)
-            return JSONResponse(
-                {
-                    "url": f"{public_base_url}/{name}",
-                    "name": name,
-                    "bytes": (directory / name).stat().st_size,
-                    **details,
-                },
-                status_code=201,
-            )
+            return {
+                "url": f"{public_base_url}/{name}",
+                "name": name,
+                "bytes": (directory / name).stat().st_size,
+                **details,
+            }
         finally:
             source.unlink(missing_ok=True)
             partial.unlink(missing_ok=True)
+
+    async def save_batch(request: Request) -> Response:
+        """Store the files of a multipart form in order, or none of them."""
+        # The form parser has no total size limit, so rely on the declared one,
+        # which the HTTP server enforces.
+        length = request.headers.get("content-length", "")
+        if not length.isdecimal():
+            return JSONResponse({"error": "Content-Length required"}, status_code=411)
+        if int(length) > MAX_VIDEO_BYTES:
+            return JSONResponse({"error": "Over 500 MB in total"}, status_code=413)
+
+        saved: list[dict] = []
+        complete = False
+        try:
+            async with request.form(max_files=MAX_FILES, max_fields=0) as form:
+                files = [f for _, f in form.multi_items() if isinstance(f, UploadFile)]
+                if not files:
+                    return JSONResponse({"error": "No files sent"}, status_code=400)
+                for number, file in enumerate(files, 1):
+                    label = file.filename or f"file {number}"
+                    try:
+                        details = await save(read_chunks(file))
+                    except BadMedia as exc:
+                        return JSONResponse(
+                            {"error": f"{label}: {exc}. Nothing was saved."},
+                            status_code=exc.status_code,
+                        )
+                    saved.append({"source": label, **details})
+            complete = True
+        finally:
+            if not complete:
+                for item in saved:
+                    (directory / item["name"]).unlink(missing_ok=True)
+        return JSONResponse({"files": saved}, status_code=201)
+
+    async def upload(request: Request) -> Response:
+        if denied := unauthorized(request):
+            return denied
+        delete_expired(directory, ttl_days)
+        content_type = request.headers.get("content-type", "")
+        if content_type.lower().startswith("multipart/form-data"):
+            return await save_batch(request)
+        try:
+            return JSONResponse(await save(request.stream()), status_code=201)
+        except BadMedia as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
 
     async def delete(request: Request) -> Response:
         if denied := unauthorized(request):

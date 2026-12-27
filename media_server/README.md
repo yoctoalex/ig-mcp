@@ -16,6 +16,17 @@ curl -T post.png -X POST -H "Authorization: Bearer $MEDIA_UPLOAD_TOKEN" \
   http://192.168.1.40:8003/upload
 ```
 
+Send up to 10 files at once, for example for a carousel, as a multipart form of at
+most 500 MB in total:
+
+```bash
+curl -F "files=@1.png" -F "files=@2.png" -F "files=@3.png" \
+  -H "Authorization: Bearer $MEDIA_UPLOAD_TOKEN" http://192.168.1.40:8003/upload
+```
+
+The response lists the results in the same order under `files`. If any file is
+rejected, none is saved.
+
 - **Images:** JPEG, PNG or WebP up to 20 MB. Stored as JPEG, at most 1440 px
   wide. Transparency becomes white.
 - **Videos:** MP4 or MOV up to 500 MB. Converted to H.264/AAC at 30 fps with a
